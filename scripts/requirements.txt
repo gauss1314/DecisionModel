@@ -1,0 +1,16 @@
+# 数据与基线（CPU 侧）
+polars>=1.0
+pyarrow>=15
+numpy>=1.26
+scikit-learn>=1.4
+lightgbm>=4.3
+xgboost>=2.0
+catboost>=1.2
+optuna>=3.6
+
+# 深度模型（宽表侧）
+torch>=2.9                 # 昇腾上装与 torch_npu 配套的版本，见实施方案 8.2
+rtdl_num_embeddings>=0.1   # PLR / PLE 数值嵌入
+
+# 昇腾（只在 910B 机器上装，版本必须和 CANN 对齐，见实施方案 8.2）
+# torch_npu==2.9.0
