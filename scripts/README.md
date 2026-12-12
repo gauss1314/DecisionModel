@@ -1,10 +1,11 @@
 # 阶段 0 与阶段 1 的脚本
 
-对应[实施方案](../plan/2026-12-11-end-to-end-vs-gbdt-implementation.md)的阶段 0（环境与体检）和阶段 1（数据与 EDA），外加 P0 的 GBDT 基线。
+对应[实施方案](../plan/2026-12-11-end-to-end-vs-gbdt-implementation.md)的阶段 0（环境与体检）和阶段 1（数据与 EDA），外加 P0 的 GBDT 基线和 P1.5 的宽表掩码预训练。
 
 跑过什么、没跑过什么，说清楚：
 
 - `metrics.py` 有自检（`python scripts/test_metrics.py`），我跑过，通过。
+- `pretrain_masktab.py`（P1.5，2026-12-12 加入）有自检（`python scripts/pretrain_masktab.py selftest`），我在 CPU 上用合成数据跑过，通过，约 1.5 分钟；另外用 `torchrun --nproc_per_node 2` 在 CPU 上跑通了双进程预训练。没在 NPU 和真数据上跑过。
 - 其余脚本只过了语法检查。本次会话里没有 polars、lightgbm、torch，也下载不到 Hugging Face 的数据文件，所以没有在真数据上跑过。第一次运行请用最小的切片，并留意下面每一步的"要看什么"。
 
 ## 跑的顺序
@@ -31,10 +32,34 @@ python scripts/build_vk_lsvd_folds.py \
 python scripts/build_vk_lsvd_sequences.py \
     --root /data/VK-LSVD/subsamples/ur0.1 --out-dir /data/work/seq
 
-# 4. GBDT 基线：先 --trials 5 跑通，再放大
+# 4. GBDT 基线：先 --trials 5 跑通，再放大；--preds-dir 留下测试集打分给 P1.5 比较
 python scripts/baselines_gbdt.py --folds-dir /data/work/folds --trials 100 \
-    --cross-fold
+    --cross-fold --preds-dir /data/work/gbdt_preds
+
+# 5. P1.5 宽表掩码预训练：预训练池用全量 1000 万用户建宽表，建模仍用 ur0.1（100 万）
+python scripts/build_vk_lsvd_folds.py --root /data/VK-LSVD/interactions \
+    --items /data/VK-LSVD/metadata/items_metadata.parquet \
+    --out-dir /data/work/folds_pool --fold A
+python scripts/build_vk_lsvd_folds.py --root /data/VK-LSVD/interactions \
+    --items /data/VK-LSVD/metadata/items_metadata.parquet \
+    --out-dir /data/work/folds_pool --fold B
+python scripts/pretrain_masktab.py prepare \
+    --fit-on /data/work/folds_pool/fold_A.parquet /data/work/folds_pool/fold_B.parquet \
+    --tables /data/work/folds_pool/fold_A.parquet /data/work/folds_pool/fold_B.parquet \
+             /data/work/folds/fold_C.parquet \
+    --out-dir /data/work/p15
+torchrun --nproc_per_node 8 scripts/pretrain_masktab.py pretrain \
+    --work-dir /data/work/p15 --tables fold_A fold_B fold_C --epochs 10 --bf16
+for init in "" "--init /data/work/p15/pretrain.pt"; do
+  python scripts/pretrain_masktab.py finetune --work-dir /data/work/p15 \
+      --table fold_C --label y_decay $init \
+      --gbdt-preds /data/work/gbdt_preds/fold_C_y_decay.parquet
+  python scripts/pretrain_masktab.py probe --work-dir /data/work/p15 \
+      --table fold_C --label y_decay $init
+done
 ```
+
+P1.5 的几处约定：`prepare` 时 `--tables` 里两个目录下都有 `fold_C` 的话，后写的会覆盖先写的，所以池子里只放观察期不晚于测试折的表（上例给折 C 用 A、B，再加折 C 自己的特征）。全量交互约 449 GB，开发阶段可以先缩小十倍：建模用 `ur0.01`，预训练池用 `ur0.1`，比例同样是 1 比 10（Hugging Face 上没有介于 `ur0.1` 和全量之间的随机用户切片）。`--gbdt-preds` 要求 GBDT 和 P1.5 用同一个 `--seed`、同一张表，否则测试用户对不上，脚本会直接报错退出。两个标签 `y_dormant`、`y_decay` 都要跑。
 
 ## 每一步要看什么
 
@@ -46,6 +71,7 @@ python scripts/baselines_gbdt.py --folds-dir /data/work/folds --trials 100 \
 | `build_vk_lsvd_folds.py` | 列数、`positive_rate_*` | 列数约 740，和你现在的输入同量级 |
 | `build_vk_lsvd_sequences.py` | `bucket_dist`、`truncated_share` | 多数用户落在小桶就把 `--max-len` 调小，省下的算力加数据量 |
 | `baselines_gbdt.py` | 三折的 `lift@5%`、集成相对最好单模的区间 | 集成明显更好就用集成当基线，否则后面的胜利是虚的 |
+| `pretrain_masktab.py` | 预训练的 `rec_loss` 曲线；微调预训练版对从零版、对 GBDT 的 `vs_gbdt` 区间；探针预训练对随机 | 预训练版在多数折上好于从零版才往下用它做 P2 宽表分支的初始化；`rec_loss` 不降先查分箱和掩码率 |
 
 ## 几个刻意的设计
 

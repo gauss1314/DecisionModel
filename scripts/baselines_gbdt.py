@@ -29,13 +29,14 @@ from metrics import bootstrap_delta, evaluate
 MAIN_METRIC = "lift@5%"
 
 
-def load_fold(path: Path, label: str) -> tuple[np.ndarray, np.ndarray, list[str]]:
+def load_fold(path: Path, label: str):
     df = pl.read_parquet(path)
     drop = {"user_id", "y_dormant", "y_decay", "imp_total"}
     feats = [c for c in df.columns if c not in drop]
     x = df.select(feats).to_numpy().astype(np.float32)
     y = df[label].to_numpy().astype(np.int8)
-    return x, y, feats
+    ids = df["user_id"].to_numpy() if "user_id" in df.columns else np.arange(len(df))
+    return x, y, feats, ids
 
 
 def split_users(n: int, seed: int = 0, shares=(0.6, 0.2, 0.2)):
@@ -145,6 +146,9 @@ def main():
     ap.add_argument("--cross-fold", action="store_true",
                     help="再做一次最早折训练、最晚折测试的前瞻检查")
     ap.add_argument("--out", type=Path, default=Path("reports/p0_baselines.json"))
+    ap.add_argument("--preds-dir", type=Path, default=None,
+                    help="把每折测试集打分写成 parquet，给 pretrain_masktab.py "
+                         "--gbdt-preds 算 bootstrap 差值")
     args = ap.parse_args()
 
     folds = sorted(args.folds_dir.glob("fold_*.parquet"))
@@ -157,7 +161,7 @@ def main():
     data: dict[str, tuple] = {}
     for fp in folds:
         fold = fp.stem.replace("fold_", "")
-        x, y, feats = load_fold(fp, args.label)
+        x, y, feats, ids = load_fold(fp, args.label)
         idx = split_users(len(y), args.seed)
         te = idx[2]
         data[fold] = (x, y, idx)
@@ -203,6 +207,13 @@ def main():
                   f"{entry['ensemble_test_metrics'][MAIN_METRIC]:.3f} "
                   f"（最好单模是 {best_single}）")
         report["folds"][fold] = entry
+        if args.preds_dir:
+            args.preds_dir.mkdir(parents=True, exist_ok=True)
+            cols = {"user_id": ids[te], **preds}
+            if len(preds) > 1:
+                cols["ensemble"] = ens
+            pl.DataFrame(cols).write_parquet(
+                args.preds_dir / f"fold_{fold}_{args.label}.parquet")
 
     # 跨折前瞻检查：在最早的折上训练，到最晚的折上打分。时间越远掉得越多，
     # 掉幅本身就是"模型多久要重训"的依据。
