@@ -1,0 +1,11 @@
+torch>=2.1
+numpy
+pandas
+pyarrow
+scikit-learn
+lightgbm
+pyyaml
+pytest
+polars>=1.0
+optuna
+scipy
